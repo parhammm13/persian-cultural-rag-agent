@@ -1,0 +1,29 @@
+# LangChain runtime.
+langchain-core>=1.0,<2.0
+langchain-openai>=0.2,<2.0
+pydantic>=2.7,<3.0
+
+# Backend API.
+fastapi
+uvicorn[standard]
+
+# Authentication (password hashing + JWT).
+bcrypt>=4.1,<6.0
+PyJWT>=2.8,<3.0
+
+# SQL application database.
+SQLAlchemy>=2.0,<3.0
+alembic>=1.13,<2.0
+PyMySQL>=1.1,<2.0
+
+# Phoenix observability (optional auto-instrumentation of LangChain).
+arize-phoenix-otel>=0.16.0
+
+# Retrieval runtime dependencies.
+hazm
+numpy
+python-dotenv
+qdrant-client
+rank-bm25
+requests
+tqdm

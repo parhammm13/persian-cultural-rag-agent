@@ -1,239 +1,276 @@
-# persian-cultural-rag-agent
+# Persian Cultural RAG Agent
 
-A step-by-step implementation of a RAG system for Persian cultural and historical content.
+A production-oriented Retrieval-Augmented Generation (RAG) backend for Iranian cultural, architectural, and historical knowledge — built with **FastAPI**, **Hybrid Retrieval (Qdrant + BM25)**, **Jina Cross-Encoder Reranking**, **OpenRouter**, **PostgreSQL + Alembic**, **JWT Authentication**, **Arize Phoenix**, and **Docker**.
 
-## Problem Statement
+> هدف پروژه ساخت یک سیستم RAG گفت‌وگومحور و مستند برای دسترسی دقیق به اطلاعات بناها، مکان‌ها و محتوای تاریخی و فرهنگی ایران است.
 
-هدف پروژه ساخت یک سیستم RAG برای دسترسی ساده‌تر و دقیق‌تر به اطلاعات مربوط به بناها و محتوای تاریخی و فرهنگی ایران است.
+---
+
+## Highlights
+
+- **Hybrid Small-to-Big Retrieval:** Combines **Qdrant** dense search (1024-dim Jina embeddings, cosine similarity) with **Hazm + BM25Okapi** sparse search, merges byte-identical duplicates (SHA-256), fuses votes at the **parent level** with Reciprocal Rank Fusion (RRF, `k=60`), and expands matched child chunks to full parent context.
+- **Cross-Encoder Reranking:** Reorders top-20 hybrid candidates with **Jina Reranker** (`jina-reranker-v2-base-multilingual`) down to the top-5 most relevant parent passages.
+- **Grounded Persian Generation:** Answers strictly from retrieved sources via **OpenRouter** with inline `[1]`–`[n]` citations and explicit refusal when evidence is insufficient.
+- **Conversational Routing & Contextualization:** `ConversationRouter` classifies each chat turn into `CHAT_ONLY`, `RAG_REQUIRED`, or `OUT_OF_DOMAIN`, rewriting follow-up turns into standalone retrieval queries using PostgreSQL conversation history.
+- **Auth & Persistence:** `bcrypt` password hashing + `PyJWT` Bearer tokens (`/auth/*`), with per-user conversation and message persistence (`users → conversations → messages`) managed via **SQLAlchemy 2.x** and **Alembic**.
+- **Observability:** Stage-level OpenInference spans (`rag.pipeline`, `rag.retrieve`, `rag.rerank`, `rag.generate`) exported to **Arize Phoenix** with optional privacy-safe mode (`PHOENIX_CAPTURE_CONTENT=false`) and `X-Request-ID` correlation logging.
+- **Containerized:** Non-root Python 3.12 Docker image with automatic `alembic upgrade head`, built-in `/health` healthcheck, and read-only runtime artifact mounts.
+
+---
 
 ## Architecture
 
 ```mermaid
-graph TD
-    A[Raw Data] --> B[Cleaning]
-    B --> C[Semantic Chunking]
-    C --> D[Embedding]
-    D --> E[(Qdrant)]
+flowchart TD
+    subgraph Offline["1. Offline Indexing Pipeline"]
+        RAW["Persian Wikipedia Pages"] --> CLEAN["Clean & Parent-Child Chunking"]
+        CLEAN --> CHUNK["chunked_data.json (Parents + Children)"]
+        CHUNK --> EMB["Jina Child Embeddings"]
+        CHUNK --> BM25B["Hazm Tokenizer + BM25 Builder"]
+    end
 
-    F[User Query] --> G1[Query Embedding]
-    F --> G2[BM25 Preprocessing]
-    G1 --> H1[Dense Retrieval]
-    E --> H1
-    G2 --> H2[BM25 Retrieval]
-    H1 --> I[RRF Fusion + Parent Expansion]
-    H2 --> I
-    I --> R[Jina Cross-Encoder Reranking]
-    R --> J[Context Builder]
-    J --> L[OpenRouter Generation]
+    subgraph Stores["2. Storage & Observability"]
+        QDRANT[("Qdrant Vector DB")]
+        BM25[("BM25 Index + ParentStore (ro mount)")]
+        PG[("PostgreSQL (users / conversations / messages)")]
+        PHOENIX["Arize Phoenix (OpenInference Traces)"]
+    end
+
+    EMB --> QDRANT
+    BM25B --> BM25
+    CHUNK --> BM25
+
+    subgraph API["3. FastAPI Application"]
+        CLIENT["Client / Swagger UI"] --> AUTH["/auth/* (JWT + bcrypt)"]
+        CLIENT --> CONV["/conversations/* (Bearer JWT)"]
+        CLIENT --> CHAT["POST /chat (Bearer JWT)"]
+        CLIENT --> QUERY["POST /query"]
+        CLIENT --> RETRIEVE["POST /retrieve"]
+
+        CHAT --> CS["ChatService"]
+        CS --> ROUTER["ConversationRouter + Query Contextualizer"]
+
+        ROUTER -->|"CHAT_ONLY"| DIRECT["Direct Reply"]
+        ROUTER -->|"OUT_OF_DOMAIN"| OOD["Domain Refusal"]
+        DIRECT --> CS
+        OOD --> CS
+
+        ROUTER -->|"RAG_REQUIRED + standalone_query"| HYBRID
+        QUERY --> HYBRID
+        RETRIEVE --> HYBRID
+
+        HYBRID["Hybrid Retriever (Jina Query Embed + BM25)"]
+        HYBRID --> FUSE["SHA-256 Dedupe + Parent RRF Fusion"]
+        FUSE --> RERANK["Jina Cross-Encoder Reranker (Top-20 to Top-5)"]
+
+        RERANK -.->|"/retrieve response"| RETRIEVE
+        RERANK --> CTX["Context Builder"]
+        CTX --> GEN["OpenRouter Generator (Grounded Persian + Citations)"]
+
+        GEN -.->|"/query response"| QUERY
+        GEN -.->|"RAG answer + sources"| CS
+    end
+
+    AUTH --> PG
+    CONV --> PG
+    CS <-->|"Load history / Persist turns"| PG
+    QDRANT <--> HYBRID
+    BM25 --> HYBRID
+    GEN -.->|"Stage Spans"| PHOENIX
 ```
 
-## Chunking
+---
 
-The data is first divided into semantic units such as leads and sections.
+## Dataset & Chunking
 
-Large units are split using a parent-child strategy, while smaller units are preserved.
+Data is segmented into semantic units (leads and sections) and split using a **parent-child** strategy so search operates on focused child chunks while generation receives full parent context:
+
+| Parameter / Metric | Value |
+|---|---|
+| Pages indexed | `4,130` |
+| Semantic units | `13,809` |
+| Parent chunks | `16,043` (target `900` / max `1200` tokens) |
+| Child chunks | `25,268` (target `400` / max `500` tokens, overlap `40`) |
+| Dense vectors | `1024`-dim Jina embeddings in Qdrant (Cosine) |
+| Retrieval → Rerank | Top-`20` hybrid candidates → Top-`5` reranked parents |
+
+---
+
+## Tech Stack
+
+| Layer | Technologies |
+|---|---|
+| API & Validation | FastAPI, Uvicorn, Pydantic v2 (`EmailStr`) |
+| Retrieval | Qdrant (`qdrant-client`), Jina Embeddings & Reranker, `rank-bm25`, `hazm` |
+| LLM & Orchestration | LangChain (`langchain-core`, `langchain-openai`), OpenRouter |
+| Database & Migrations | PostgreSQL, SQLAlchemy 2.x, Alembic, `psycopg2-binary` |
+| Authentication | `PyJWT`, `bcrypt` |
+| Observability | Arize Phoenix (`arize-phoenix-otel`), OpenTelemetry / OpenInference |
+| Containerization | Docker, Docker Compose |
+
+---
+
+## Project Structure
 
 ```text
-PAGE
- │
- └── Semantic Unit
-        │
-        ▼
-      Parent
-        │
-        ▼
-      Children
+persian-cultural-rag-agent/
+├── alembic/                    # Database migrations (users, conversations, messages)
+├── src/
+│   ├── api/                    # FastAPI app, routes, schemas, middleware, error handlers
+│   ├── core/                   # Structured logging & JWT/bcrypt security
+│   ├── data/                   # Offline cleaning, combining & parent-child chunking
+│   ├── database/               # SQLAlchemy base, session, ORM models & repositories
+│   ├── evaluation/             # Retrieval & generation evaluation scripts + review UI
+│   ├── rag/                    # Stateless RAGPipeline, OpenRouter generator, Phoenix tracer, factory
+│   ├── retrieval/              # BM25, Qdrant dense, hybrid RRF + ParentStore, Jina reranker
+│   └── services/               # Auth, Conversation, Chat, Router, Contextualizer, RAG & Retrieval services
+├── tests/                      # Unit & API tests (auth, chat_history, database, api)
+├── Dockerfile
+├── docker-compose.yml
+├── .env.example
+└── requirements.txt
 ```
 
-Current configuration:
+---
 
-```text
-child_target_tokens  = 400
-child_max_tokens     = 500
-child_overlap_tokens = 40
+## Quick Start (Docker)
 
-parent_target_tokens = 900
-parent_max_tokens    = 1200
-```
-
-Current dataset:
-
-```text
-pages          : 4,130
-semantic_units : 13,809
-parents        : 16,043
-children       : 25,268
-```
-
-## Data Schema
-
-The processed chunk file follows this structure:
-
-```json
-{
-  "config": {},
-  "stats": {},
-  "parents": [
-    {
-      "parent_id": "...",
-      "page_id": "...",
-      "page_title": "...",
-      "page_url": "...",
-      "section_heading": "...",
-      "text": "...",
-      "tokens": 850
-    }
-  ],
-  "children": [
-    {
-      "chunk_id": "...",
-      "parent_id": "...",
-      "page_id": "...",
-      "page_title": "...",
-      "page_url": "...",
-      "section_heading": "...",
-      "text": "...",
-      "tokens": 380
-    }
-  ]
-}
-```
-
-## Retrieval
-
-Dense retrieval currently uses:
-
-- Jina embeddings
-- 1024-dimensional vectors
-- Qdrant vector database
-- Cosine similarity
-- Configurable Top-K retrieval
-- Scores, metadata, and source URLs
-
-```text
-Query
-  ↓
-Query Embedding
-  ↓
-Qdrant Search
-  ↓
-Top-K Children
-  ↓
-RetrievalResult
-```
-
-### Hybrid Retrieval (v0.2)
-
-`hybrid_retriever.py` combines dense + BM25 with Reciprocal Rank Fusion (RRF, k=60),
-fuses at the **parent level** (sibling children of one parent accumulate votes),
-merges byte-identical duplicate chunks (SHA256 text fingerprint), and returns
-parent texts (small-to-big).
-
-```text
-Query
-  ├─→ Dense retrieval   → ranked list (2×K children)
-  └─→ BM25 retrieval    → ranked list (2×K children)
-            ↓
-   Duplicate merge (identical text → canonical chunk_id)
-            ↓
-   Parent projection (children → parents)
-            ↓
-   RRF fusion at parent level
-            ↓
-     Top-K RetrievalResult (parent texts + child provenance)
-```
-
-Structured JSON logs are emitted per query (`retrieve.start`, `sparse.done`,
-`dense.done`, `dedupe.done`, `retrieve.done`) with a shared `run_id`,
-ready for later LangSmith ingestion.
-
-Usage:
+### 1. Configure environment
 
 ```powershell
-# Full hybrid (Jina API + Qdrant required)
-python -m src.retrieval.hybrid_retriever "query" --top-k 5
-
-# BM25-only offline mode
-python -m src.retrieval.hybrid_retriever "query" --no-dense --top-k 3
-
-# Child-level fusion without parent expansion
-python -m src.retrieval.hybrid_retriever "query" --no-parent-fusion
-
-# DEBUG logging
-python -m src.retrieval.hybrid_retriever "query" --verbose
+Copy-Item .env.example .env
 ```
 
-### Reranking
+Fill in your credentials in `.env`:
+- `OPENROUTER_API_KEY`, `JINA_API_KEY`, `JWT_SECRET_KEY`
+- `DATABASE_URL` — use the explicit `postgresql+psycopg2://` scheme with `SQLAlchemy>=2.1` and `psycopg2-binary`
+- `API_PORT` — defaults to `8000` (set e.g. `8001` if port `8000` is occupied on your host)
 
-Retrieval is fast but reads documents in isolation. Reranking is slower but reads
-the query together with every candidate, producing a more precise final order.
+### 2. Ensure runtime dependencies & artifacts are ready
 
-`JinaReranker` uses the Jina Reranker API (`jina-reranker-v2-base-multilingual`)
-to reorder hybrid candidates. The returned `score` is the cross-encoder
-relevance score; the original dense/BM25/RRF score is preserved in
-`metadata["retrieval_score"]`.
+- **External services** reachable at the URLs in `.env`: PostgreSQL (`5432`), Qdrant (`6333`), and optionally Arize Phoenix (`6006`).
+- **Prebuilt retrieval artifacts** placed locally (mounted read-only into the container by `docker-compose.yml`):
+  - `Data/processed/bm25/index.pkl` and `Data/processed/bm25/metadata.json`
+  - `Data/processed/chunked_data.json`
 
-```text
-Top-20 hybrid candidates
-  ↓
-Jina cross-encoder rerank
-  ↓
-Top-5 RetrievalResult (reranked)
-```
-
-## Generation
-
-`RAGPipeline` (`src/rag/pipeline.py`) orchestrates the full flow:
-retrieve → rerank → build context → generate.
-
-- **Context builder**: numbered Persian blocks (page title, section heading,
-  source URL, text), capped at `max_context_chars` (default 18,000).
-- **Generator**: `OpenRouterGenerator` calls the OpenRouter chat completions
-  endpoint with a grounded Persian system prompt — answer only from sources,
-  cite claims like `[1]`, say explicitly when sources are insufficient.
-- **Response**: `RAGResponse` with `answer`, ranked `Source` entries
-  (chunk_id, page title, section heading, URL, score), model name, and token usage.
-- **Tracing**: stage-level spans (`rag.pipeline`, `rag.retrieve`, `rag.rerank`,
-  `rag.generate`) using OpenInference conventions, exported to
-  [Arize Phoenix](https://arize.com/phoenix/). Content capture can be disabled
-  via `PHOENIX_CAPTURE_CONTENT=0` for privacy-safe traces.
-
-Configuration comes from `.env` via `RAGSettings.from_env()` (`src/rag/factory.py`),
-which wires BM25 + dense + hybrid retrievers, reranker, and generator into a
-single pipeline. Key variables: `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`,
-`JINA_API_KEY`, `QDRANT_URL`, plus optional tuning: `RAG_CANDIDATE_K` (20),
-`RAG_FINAL_K` (5), `RAG_MAX_CONTEXT_CHARS` (18000), `RAG_API_TIMEOUT` (120),
-`PHOENIX_*` tracing settings.
-
-Usage:
-
-```powershell
-# Run the full RAG pipeline end-to-end (Qdrant + Jina + OpenRouter required)
-python -m src.rag.test
-```
-
-## Status
-
-**v0.3-evaluated-rag**
-Completed in this release: data processing, chunking, embedding, vector storage,
-dense retrieval, BM25 sparse retrieval, hybrid retrieval (RRF + parent expansion),
-reranking, context building, OpenRouter grounded generation, Phoenix observability.
-
-We fully evaluated both the retrieval and generation stages
-
-## Docker
-
-1. Copy `.env.example` to `.env` and fill in your API keys (`OPENROUTER_API_KEY`, `JINA_API_KEY`, `JWT_SECRET_KEY`, `DATABASE_URL`).
-   - With `SQLAlchemy>=2.1` and `psycopg2-binary`, use the `postgresql+psycopg2://` scheme in `DATABASE_URL`.
-   - Set `API_PORT` in `.env` if port `8000` is already in use on your host.
-2. Ensure external services (PostgreSQL, Qdrant, and optionally Arize Phoenix) are running and reachable at the URLs in `.env`.
-3. Place the generated runtime artifacts at:
-   - `Data/processed/bm25/` (`index.pkl`, `metadata.json`)
-   - `Data/processed/chunked_data.json`
-4. Build and start the API container (runs `alembic upgrade head` on startup):
+### 3. Build and run
 
 ```powershell
 docker compose up --build -d
 ```
 
-Swagger UI will be available at `http://localhost:8000/docs` (or `http://localhost:<API_PORT>/docs`).
+On startup, the container runs `alembic upgrade head` automatically and starts Uvicorn on port `8000`.
+
+- **Swagger UI:** `http://127.0.0.1:8000/docs` (or `http://127.0.0.1:<API_PORT>/docs`)
+- **Health check:** `http://127.0.0.1:8000/health`
+- **Qdrant Dashboard:** `http://127.0.0.1:6333/dashboard`
+- **Arize Phoenix UI:** `http://127.0.0.1:6006`
+
+---
+
+## Local Development (Without Docker)
+
+Requires **Python 3.12+** (required by `hazm==0.12.1`).
+
+```powershell
+pip install -r requirements.txt
+alembic upgrade head
+uvicorn src.api.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+CLI tools for direct retrieval/pipeline inspection:
+
+```powershell
+# Hybrid retrieval (Dense + BM25)
+python -m src.retrieval.hybrid_retriever "تخت جمشید" --top-k 5
+
+# BM25-only offline mode
+python -m src.retrieval.hybrid_retriever "مسجد نصیرالملک" --no-dense --top-k 3
+```
+
+---
+
+## API Reference
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/health` | No | Service health check |
+| `POST` | `/auth/register` | No | Register a new user (`email`, `password`) |
+| `POST` | `/auth/login` | No | Obtain a JWT Bearer access token |
+| `GET` | `/auth/me` | Bearer | Return the authenticated user's profile |
+| `POST` | `/retrieve` | No | Hybrid retrieval + Jina reranking (no generation) |
+| `POST` | `/query` | No | Stateless end-to-end RAG query with citations |
+| `POST` | `/conversations` | Bearer | Create a conversation |
+| `GET` | `/conversations` | Bearer | List authenticated user's conversations |
+| `GET` | `/conversations/{id}` | Bearer | Get conversation details |
+| `GET` | `/conversations/{id}/messages` | Bearer | List persisted messages in a conversation |
+| `DELETE` | `/conversations/{id}` | Bearer | Delete a conversation and its messages |
+| `POST` | `/chat` | Bearer | Stateful routed chat (`CHAT_ONLY` / `RAG_REQUIRED` / `OUT_OF_DOMAIN`) |
+
+### Example Requests
+
+```bash
+# 1. Health check
+curl http://127.0.0.1:8000/health
+
+# 2. Stateless RAG query
+curl -X POST http://127.0.0.1:8000/query \
+  -H "Content-Type: application/json" \
+  -d '{"query": "مسجد صورتی ایران کجاست و نامش چیست؟"}'
+
+# 3. Hybrid retrieval + reranking only
+curl -X POST http://127.0.0.1:8000/retrieve \
+  -H "Content-Type: application/json" \
+  -d '{"query": "مسجد نصیرالملک شیراز", "top_k": 3}'
+
+# 4. Register, login, create a conversation, and chat
+curl -X POST http://127.0.0.1:8000/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"email": "user@example.com", "password": "StrongPassword123!"}'
+
+TOKEN=$(curl -s -X POST http://127.0.0.1:8000/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email": "user@example.com", "password": "StrongPassword123!"}' | jq -r .access_token)
+
+CONV_ID=$(curl -s -X POST http://127.0.0.1:8000/conversations \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title": "تخت جمشید"}' | jq -r .id)
+
+curl -X POST http://127.0.0.1:8000/chat \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"conversation_id\": $CONV_ID, \"message\": \"تخت جمشید متعلق به کدام دوره تاریخی است؟\"}"
+```
+
+---
+
+## Configuration
+
+See [`.env.example`](.env.example) for the complete list. Key settings:
+
+| Variable | Description | Default |
+|---|---|---|
+| `API_PORT` | Host port mapped to container port `8000` | `8000` |
+| `OPENROUTER_API_KEY` | OpenRouter API key (required) | — |
+| `OPENROUTER_MODEL` | Generation model slug (pin a stable model for production) | `openrouter/free` |
+| `JINA_API_KEY` | Jina API key for embeddings and reranking (required) | — |
+| `QDRANT_URL` / `QDRANT_COLLECTION` | Qdrant endpoint & collection name | `http://localhost:6333` / `persian_cultural_chunks` |
+| `DATABASE_URL` | PostgreSQL SQLAlchemy URL (`postgresql+psycopg2://...`) | — |
+| `JWT_SECRET_KEY` | Secret key used to sign JWT access tokens | — |
+| `RAG_CANDIDATE_K` / `RAG_FINAL_K` | Hybrid candidate count / post-rerank context count | `20` / `5` |
+| `PHOENIX_TRACING_ENABLED` / `PHOENIX_BATCH` | Enable Phoenix tracing & async batch export | `true` / `true` |
+| `PHOENIX_CAPTURE_CONTENT` | Set `false` to omit raw queries/answers from traces | `true` |
+| `CHAT_ROUTER_MODEL` | Model used for turn routing & query contextualization | `openrouter/free` |
+
+---
+
+## Testing & Evaluation
+
+Run the unit and API test suite (uses isolated fakes and SQLite — no live Postgres/Qdrant required):
+
+```powershell
+python -m pytest -v
+```
+
+Offline retrieval and generation evaluation scripts live under `src/evaluation/` (`evaluate_retrieval.py`, `evaluate_generation.py`, `build_dataset.py`, and the Gradio human-review helper `review.py`).
