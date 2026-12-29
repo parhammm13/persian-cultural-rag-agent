@@ -220,3 +220,20 @@ dense retrieval, BM25 sparse retrieval, hybrid retrieval (RRF + parent expansion
 reranking, context building, OpenRouter grounded generation, Phoenix observability.
 
 We fully evaluated both the retrieval and generation stages
+
+## Docker
+
+1. Copy `.env.example` to `.env` and fill in your API keys (`OPENROUTER_API_KEY`, `JINA_API_KEY`, `JWT_SECRET_KEY`, `DATABASE_URL`).
+   - With `SQLAlchemy>=2.1` and `psycopg2-binary`, use the `postgresql+psycopg2://` scheme in `DATABASE_URL`.
+   - Set `API_PORT` in `.env` if port `8000` is already in use on your host.
+2. Ensure external services (PostgreSQL, Qdrant, and optionally Arize Phoenix) are running and reachable at the URLs in `.env`.
+3. Place the generated runtime artifacts at:
+   - `Data/processed/bm25/` (`index.pkl`, `metadata.json`)
+   - `Data/processed/chunked_data.json`
+4. Build and start the API container (runs `alembic upgrade head` on startup):
+
+```powershell
+docker compose up --build -d
+```
+
+Swagger UI will be available at `http://localhost:8000/docs` (or `http://localhost:<API_PORT>/docs`).

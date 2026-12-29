@@ -1,0 +1,34 @@
+# Secrets & Git
+.env
+.env.*
+.git
+.gitignore
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Docker & editor/agent files
+Dockerfile
+docker-compose.yml
+.dockerignore
+.claude/
+.vscode/
+
+# Tests, notebooks, logs, and docs
+tests/
+NoteBook/
+extra/
+rvalution/
+*.log
+*.md
+result.txt
+test.py
+pytest.ini
+
+# Runtime data is mounted via docker-compose volumes
+Data/

@@ -1,0 +1,16 @@
+services:
+  persian-rag-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: persian-cultural-rag-agent
+    restart: unless-stopped
+    ports:
+      - "${API_PORT:-8000}:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./Data/processed/bm25:/app/Data/processed/bm25:ro
+      - ./Data/processed/chunked_data.json:/app/Data/processed/chunked_data.json:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

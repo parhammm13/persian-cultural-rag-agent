@@ -12,6 +12,5 @@ project_context.md
 test.py
 
 extra
-requirements.txt
 .claude
 pytest.ini

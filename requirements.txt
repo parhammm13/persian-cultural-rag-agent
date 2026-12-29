@@ -1,0 +1,37 @@
+# Core Packages from your project
+fastapi==0.162.0
+starlette==1.10.0
+pydantic==2.14.2
+python-dotenv==1.2.4
+Requests==2.34.2
+SQLAlchemy==2.1.6
+qdrant_client==1.20.0
+rank_bm25==0.2.2
+hazm==0.12.1
+langchain_core==1.7.3
+langchain_openai==1.7.3
+tiktoken==0.13.0
+gradio==6.31.0
+
+# Deduplicated packages
+PyJWT==2.15.1
+tqdm==4.67.3
+
+# Updated for Python 3.12 compatibility (required by hazm==0.12.1)
+numpy>=1.26.4
+pandas>=2.2.0
+
+# Corrected pipreqs package mappings (for bcrypt & Arize Phoenix)
+bcrypt>=4.1.2
+arize-phoenix-otel>=0.17.2
+openinference-instrumentation-langchain>=0.1.81
+openinference-instrumentation-openai>=0.1.15
+opentelemetry-sdk>=1.27.0
+opentelemetry-exporter-otlp>=1.27.0
+
+# Runtime Server, Migrations & PostgreSQL Driver (missed by pipreqs)
+uvicorn[standard]>=0.30.0
+alembic>=1.13.1
+psycopg2-binary>=2.9.9
+python-multipart>=0.0.9
+email-validator>=2.0.0
